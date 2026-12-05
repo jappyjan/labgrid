@@ -10,7 +10,7 @@ import sys
 import time
 
 from .common import Reservation, ReservationState, TAG_KEY, TAG_VAL
-from .generated import labgrid_coordinator_pb2 as messages
+from .generated import labgrid_coordinator_pb2
 
 
 async def run_session(session, *, user_error, command_error):
@@ -51,7 +51,9 @@ async def run_session(session, *, user_error, command_error):
         # Shield creation so cancellation cannot lose the token before cleanup.
         creation = asyncio.ensure_future(
             session.stub.CreateReservation(
-                messages.CreateReservationRequest(filters={"main": messages.Reservation.Filter(filter=filters)}),
+                labgrid_coordinator_pb2.CreateReservationRequest(
+                    filters={"main": labgrid_coordinator_pb2.Reservation.Filter(filter=filters)}
+                ),
                 timeout=10,
             )
         )
@@ -69,7 +71,7 @@ async def run_session(session, *, user_error, command_error):
             if remaining <= 0:
                 raise user_error("timed out waiting for a matching place")
             response = await session.stub.PollReservation(
-                messages.PollReservationRequest(token=token), timeout=min(10, remaining)
+                labgrid_coordinator_pb2.PollReservationRequest(token=token), timeout=min(10, remaining)
             )
             reservation = Reservation.from_pb2(response.reservation)
             if reservation.state is ReservationState.allocated:
@@ -113,7 +115,9 @@ async def run_session(session, *, user_error, command_error):
         async def keepalive():
             while True:
                 await asyncio.sleep(1)
-                await session.stub.PollReservation(messages.PollReservationRequest(token=token), timeout=10)
+                await session.stub.PollReservation(
+                    labgrid_coordinator_pb2.PollReservationRequest(token=token), timeout=10
+                )
                 if not await asyncio.wait_for(session.sync_with_coordinator(), timeout=10):
                     raise user_error("coordinator stream disconnected; stopping child command")
                 if session.get_place(place).acquired != owner:
@@ -148,11 +152,13 @@ async def run_session(session, *, user_error, command_error):
                 # Drop the reservation while still holding the claim. Releasing last
                 # lets the native scheduler immediately allocate the next waiter.
                 if token:
-                    await session.stub.CancelReservation(messages.CancelReservationRequest(token=token), timeout=10)
+                    await session.stub.CancelReservation(
+                        labgrid_coordinator_pb2.CancelReservationRequest(token=token), timeout=10
+                    )
             finally:
                 if attempted:
                     await session.stub.ReleasePlace(
-                        messages.ReleasePlaceRequest(placename=place, fromuser=owner), timeout=10
+                        labgrid_coordinator_pb2.ReleasePlaceRequest(placename=place, fromuser=owner), timeout=10
                     )
 
         cleaning = asyncio.create_task(cleanup())
