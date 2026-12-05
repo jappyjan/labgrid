@@ -755,6 +755,44 @@ usage: labgrid\-client sd\-mux [\-\-name NAME] {dut,host,off,client,get}
 .B \-\-name <name>, \-n <name>
 optional resource name
 .UNINDENT
+.SS labgrid\-client session
+.sp
+reserve a place for an isolated child command
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+usage: labgrid\-client session [\-\-filter KEY=VALUE]
+                              [\-\-wait\-timeout WAIT_TIMEOUT] \-\-purpose PURPOSE
+                              [\-\-artifacts ARTIFACTS]
+                              ...
+.EE
+.UNINDENT
+.UNINDENT
+.INDENT 0.0
+.TP
+.B child
+\-\- COMMAND [ARG ...]
+.UNINDENT
+.INDENT 0.0
+.TP
+.B \-\-filter <key=value>
+.UNINDENT
+.INDENT 0.0
+.TP
+.B \-\-wait\-timeout <wait_timeout>
+allocation timeout in seconds
+.UNINDENT
+.INDENT 0.0
+.TP
+.B \-\-purpose <purpose>
+task or thread description
+.UNINDENT
+.INDENT 0.0
+.TP
+.B \-\-artifacts <artifacts>
+parent for a unique session directory
+.UNINDENT
 .SS labgrid\-client set\-comment
 .sp
 update the place comment
@@ -1116,6 +1154,53 @@ Choose tool for writing images (default: dd)
 .B \-\-name <name>, \-n <name>
 optional resource name
 .UNINDENT
+.SH ISOLATED COMMAND SESSIONS (JAPPYJAN FORK)
+.sp
+Use a single session for a complete hardware operation. Build before reserving:
+.INDENT 0.0
+.INDENT 3.5
+.sp
+.EX
+labgrid\-client \-x lab\-host:20408 session \-\-filter board=reader \e
+    \-\-purpose \(aqATT\-1154: firmware validation\(aq \-\-wait\-timeout 300 \e
+    \-\- sh \-c \(aqlabgrid\-client show; python validate.py\(aq
+.EE
+.UNINDENT
+.UNINDENT
+.sp
+Use \fB\-p reader\-1\fP before \fBsession\fP to reserve one specific place, or repeated
+\fB\-\-filter KEY=VALUE\fP arguments to select any compatible place. Reservations
+use the coordinator\(aqs existing priority/age scheduler. The allocation wait is
+bounded; the child command\(aqs duration is not limited.
+.sp
+Each invocation has a unique native client identity, including when clients
+share a host, login and SSH credentials. The child inherits that identity and
+\fBLG_PLACE\fP, \fBLG_TOKEN\fP, \fBLG_COORDINATOR\fP, \fBLG_SESSION_ID\fP,
+\fBLG_SESSION_PURPOSE\fP and \fBLG_ARTIFACTS\fP\&. \fB\-c ENV.yaml\fP supplies \fBLG_ENV\fP\&.
+The artifact directory is a unique subdirectory of \fB\-\-artifacts\fP (default
+\fBlab\-artifacts\fP) and contains lifecycle metadata in \fBsession.json\fP\&.
+Child output remains attached to the caller; save evidence in \fBLG_ARTIFACTS\fP\&.
+The client\(aqs Python environment is prepended to the child\(aqs \fBPATH\fP so Python
+scripts and native commands use the same installed dependencies.
+.sp
+Use native commands inside the child without independently acquiring or
+releasing the place. Nested sessions are rejected. The child and descendants
+are stopped before the reservation and claim are released, including on
+failure, SIGINT or SIGTERM. The command\(aqs exit status is preserved.
+A problem while stopping them does not prevent the release; unexpected ones are
+reported and recorded as \fBcleanup_warning\fP in \fBsession.json\fP\&.
+A lost claim or failed reservation keepalive stops the child.
+.sp
+SIGKILL of the parent and host failure can leave a claim and child processes
+behind. Inspect \fBwho\fP, metadata and process state, stop the abandoned hardware
+operation, then deliberately recover with \fBrelease \-\-kick\fP and
+\fBcancel\-reservation TOKEN\fP\&. There is no automatic takeover or claim expiry.
+This coordinates trusted clients; identity variables are not authentication.
+.sp
+Install the optional agent skill by linking \fBskills/labgrid\fP into
+your agent\(aqs global skills directory. No MCP server is required. This client
+extension is based on labgrid 26.0.1 and requires no coordinator/exporter
+changes when connecting to a labgrid 26.x deployment.
 .SH CONFIGURATION FILE
 .sp
 The configuration file follows the description in \fBlabgrid\-device\-config\fP(5).
