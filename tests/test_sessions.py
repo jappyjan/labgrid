@@ -1,5 +1,6 @@
 """Concurrent real CLI processes using the real coordinator and reservation queue."""
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -59,13 +60,23 @@ def places(coordinator):
         cli("-p", name, "delete")
 
 
-def start(tmp_path, name, *, place=None, code="import time; time.sleep(60)", timeout=10):
+def start(tmp_path, name, *, place=None, code="import time; time.sleep(60)", timeout=10,
+          killpg_errno=None):
     marker = tmp_path / f"{name}.json"
     script = ("import os,json; from pathlib import Path; "
               f"Path({str(marker)!r}).write_text(json.dumps(dict(os.environ, CHILD_PID=str(os.getpid())))); " + code)
     args = ["-p", place] if place else []
+    client = ["-m", "labgrid.remote.client"]
+    if killpg_errno is not None:
+        # Linux does not report EPERM for a finished process group, so inject it.
+        client = ["-c", ("import os\n"
+                         "def killpg(pid, signum):\n"
+                         f"    raise OSError({int(killpg_errno)}, 'injected killpg failure')\n"
+                         "os.killpg = killpg\n"
+                         "from labgrid.remote.client import main\n"
+                         "main()")]
     process = subprocess.Popen(
-        [sys.executable, "-m", "labgrid.remote.client", *args, "session",
+        [sys.executable, *client, *args, "session",
          "--filter", "board=reader", "--purpose", name, "--artifacts", str(tmp_path),
          "--wait-timeout", str(timeout), "--", "python", "-c", script],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -139,6 +150,37 @@ def test_session_lifecycle(places, tmp_path, outcome):
         metadata = json.loads((Path(env["LG_ARTIFACTS"]) / "session.json").read_text())
         assert metadata["purpose"] == outcome
         assert metadata["state"] == "finished"
+    finally:
+        stop(process)
+    assert_free()
+
+
+@pytest.mark.parametrize("outcome,killpg_errno", [
+    ("success", errno.EPERM),
+    ("failure", errno.EPERM),
+    ("failure", errno.ESRCH),
+    ("failure", errno.EINVAL),
+    ("sigterm", errno.EPERM),
+    ("sigterm", errno.EINVAL),
+])
+def test_session_releases_when_killpg_fails(places, tmp_path, outcome, killpg_errno):
+    code = {"success": "pass", "failure": "raise SystemExit(7)", "sigterm": "import time; time.sleep(60)"}[outcome]
+    process, marker = start(tmp_path, outcome, place="reader-a", code=code, killpg_errno=killpg_errno)
+    try:
+        env = ready(process, marker)
+        if outcome == "sigterm":
+            process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=15)
+        assert process.returncode == {"success": 0, "failure": 7, "sigterm": 143}[outcome], (stdout, stderr)
+        assert "Traceback" not in stderr
+        # An unsignallable group must not leave the running command behind.
+        assert not psutil.pid_exists(int(env["CHILD_PID"]))
+        assert ("killing the command" in stderr) == (outcome == "sigterm" and killpg_errno == errno.EPERM)
+        metadata = json.loads((Path(env["LG_ARTIFACTS"]) / "session.json").read_text())
+        assert metadata["state"] == "finished"
+        if outcome != "sigterm":
+            assert metadata["exit_code"] == process.returncode
+        assert ("cleanup_warning" in metadata) == (killpg_errno == errno.EINVAL)
     finally:
         stop(process)
     assert_free()

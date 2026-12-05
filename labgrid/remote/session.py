@@ -42,6 +42,12 @@ async def run_session(session, *, user_error, command_error):
         temporary.write_text(json.dumps(metadata, indent=2) + "\n")
         temporary.replace(artifacts / "session.json")
 
+    def warn(message):
+        metadata["cleanup_warning"] = "; ".join(filter(None, [metadata.get("cleanup_warning"), message]))
+        # A lost terminal must not turn a warning into a failed cleanup.
+        with contextlib.suppress(OSError, ValueError):
+            print(f"Session cleanup warning: {message}", file=sys.stderr, flush=True)
+
     record()
     print(f"Session {args.session_id}: {args.purpose}\nArtifacts: {artifacts}", file=sys.stderr, flush=True)
     token = place = process = None
@@ -133,33 +139,57 @@ async def run_session(session, *, user_error, command_error):
             raise command_error("session command failed", code)
     finally:
 
-        async def cleanup():
+        async def stop_processes():
             # Stop descendants before releasing hardware, including background children.
             if process is not None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    pass
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                await process.wait()
+                for signum in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(process.pid, signum)
+                    except ProcessLookupError:
+                        pass
+                    except OSError as error:
+                        # macOS also reports EPERM, not ESRCH, for a group that has already finished.
+                        running = process.returncode is None
+                        if not isinstance(error, PermissionError):
+                            name = signal.Signals(signum).name
+                            warn(f"cannot signal the command's process group with {name}: {error}")
+                        elif running:
+                            with contextlib.suppress(OSError, ValueError):
+                                print(
+                                    "Not permitted to signal the command's process group; killing the command",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                        if running:
+                            with contextlib.suppress(ProcessLookupError):
+                                process.kill()
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=5)
+                    except asyncio.TimeoutError:
+                        if signum is signal.SIGKILL:
+                            warn("the command did not exit after SIGKILL")
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+        async def cleanup():
             try:
-                # Drop the reservation while still holding the claim. Releasing last
-                # lets the native scheduler immediately allocate the next waiter.
-                if token:
-                    await session.stub.CancelReservation(
-                        labgrid_coordinator_pb2.CancelReservationRequest(token=token), timeout=10
-                    )
+                await stop_processes()
+            except Exception as error:  # releasing the hardware must not be skipped
+                warn(f"stopping the command failed: {error!r}")
             finally:
-                if attempted:
-                    await session.stub.ReleasePlace(
-                        labgrid_coordinator_pb2.ReleasePlaceRequest(placename=place, fromuser=owner), timeout=10
-                    )
+                try:
+                    # Drop the reservation while still holding the claim. Releasing last
+                    # lets the native scheduler immediately allocate the next waiter.
+                    if token:
+                        await session.stub.CancelReservation(
+                            labgrid_coordinator_pb2.CancelReservationRequest(token=token), timeout=10
+                        )
+                finally:
+                    if attempted:
+                        await session.stub.ReleasePlace(
+                            labgrid_coordinator_pb2.ReleasePlaceRequest(placename=place, fromuser=owner), timeout=10
+                        )
 
         cleaning = asyncio.create_task(cleanup())
         try:
