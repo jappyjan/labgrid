@@ -28,8 +28,14 @@ async def run_session(session, *, user_error, command_error):
     artifacts = Path(args.artifacts).resolve() / args.session_id
     artifacts.mkdir(parents=True, mode=0o700)
     owner = f"{session.gethostname()}/{session.getuser()}"
-    metadata = {"id": args.session_id, "owner": owner, "purpose": args.purpose,
-                "coordinator": session.address, "state": "waiting", "started": time.time()}
+    metadata = {
+        "id": args.session_id,
+        "owner": owner,
+        "purpose": args.purpose,
+        "coordinator": session.address,
+        "state": "waiting",
+        "started": time.time(),
+    }
 
     def record():
         temporary = artifacts / "session.json.tmp"
@@ -43,10 +49,12 @@ async def run_session(session, *, user_error, command_error):
     attempted = False
     try:
         # Shield creation so cancellation cannot lose the token before cleanup.
-        creation = asyncio.ensure_future(session.stub.CreateReservation(
-            messages.CreateReservationRequest(filters={
-                "main": messages.Reservation.Filter(filter=filters)
-            }), timeout=10))
+        creation = asyncio.ensure_future(
+            session.stub.CreateReservation(
+                messages.CreateReservationRequest(filters={"main": messages.Reservation.Filter(filter=filters)}),
+                timeout=10,
+            )
+        )
         try:
             response = await asyncio.shield(creation)
         finally:
@@ -61,10 +69,11 @@ async def run_session(session, *, user_error, command_error):
             if remaining <= 0:
                 raise user_error("timed out waiting for a matching place")
             response = await session.stub.PollReservation(
-                messages.PollReservationRequest(token=token), timeout=min(10, remaining))
+                messages.PollReservationRequest(token=token), timeout=min(10, remaining)
+            )
             reservation = Reservation.from_pb2(response.reservation)
             if reservation.state is ReservationState.allocated:
-                place, = reservation.allocations["main"]
+                (place,) = reservation.allocations["main"]
                 break
             if reservation.state is not ReservationState.waiting:
                 raise user_error(f"reservation entered state {reservation.state.name}")
@@ -75,20 +84,26 @@ async def run_session(session, *, user_error, command_error):
         metadata["place"] = place
         record()
         attempted = True
-        await asyncio.wait_for(session._acquire_place(place), timeout=max(.001, deadline - time.monotonic()))
+        await asyncio.wait_for(session._acquire_place(place), timeout=max(0.001, deadline - time.monotonic()))
         metadata.update(place=place, state="running")
         record()
         child_env = os.environ.copy()
         # Children use the same installed client and Python dependencies, even
         # when this executable was launched through a uv tool installation.
         child_env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + child_env.get("PATH", "")
-        child_env.update(LG_SESSION_ID=args.session_id, LG_SESSION_PURPOSE=args.purpose,
-                         LG_PLACE=place, LG_TOKEN=token, LG_COORDINATOR=session.address,
-                         LG_ARTIFACTS=str(artifacts))
+        child_env.update(
+            LG_SESSION_ID=args.session_id,
+            LG_SESSION_PURPOSE=args.purpose,
+            LG_PLACE=place,
+            LG_TOKEN=token,
+            LG_COORDINATOR=session.address,
+            LG_ARTIFACTS=str(artifacts),
+        )
         if args.config:
             child_env["LG_ENV"] = str(Path(args.config).resolve())
-        spawning = asyncio.create_task(asyncio.create_subprocess_exec(
-            *args.child, env=child_env, start_new_session=True))
+        spawning = asyncio.create_task(
+            asyncio.create_subprocess_exec(*args.child, env=child_env, start_new_session=True)
+        )
         try:
             process = await asyncio.shield(spawning)
         finally:
@@ -113,6 +128,7 @@ async def run_session(session, *, user_error, command_error):
             code = process.returncode if process.returncode > 0 else 128 - process.returncode
             raise command_error("session command failed", code)
     finally:
+
         async def cleanup():
             # Stop descendants before releasing hardware, including background children.
             if process is not None:
@@ -136,7 +152,8 @@ async def run_session(session, *, user_error, command_error):
             finally:
                 if attempted:
                     await session.stub.ReleasePlace(
-                        messages.ReleasePlaceRequest(placename=place, fromuser=owner), timeout=10)
+                        messages.ReleasePlaceRequest(placename=place, fromuser=owner), timeout=10
+                    )
 
         cleaning = asyncio.create_task(cleanup())
         try:
