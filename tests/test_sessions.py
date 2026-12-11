@@ -60,21 +60,23 @@ def places(coordinator):
         cli("-p", name, "delete")
 
 
+def fail(function, error):
+    """Client-side source replacing os.<function> with one that raises error (source text)."""
+    return (f"def {function}(*args):\n"
+            f"    raise {error}\n"
+            f"os.{function} = {function}\n")
+
+
 def start(tmp_path, name, *, place=None, code="import time; time.sleep(60)", timeout=10,
-          killpg_errno=None):
+          inject=None):
     marker = tmp_path / f"{name}.json"
     script = ("import os,json; from pathlib import Path; "
               f"Path({str(marker)!r}).write_text(json.dumps(dict(os.environ, CHILD_PID=str(os.getpid())))); " + code)
     args = ["-p", place] if place else []
     client = ["-m", "labgrid.remote.client"]
-    if killpg_errno is not None:
-        # Linux does not report EPERM for a finished process group, so inject it.
-        client = ["-c", ("import os\n"
-                         "def killpg(pid, signum):\n"
-                         f"    raise OSError({int(killpg_errno)}, 'injected killpg failure')\n"
-                         "os.killpg = killpg\n"
-                         "from labgrid.remote.client import main\n"
-                         "main()")]
+    if inject is not None:
+        # Linux does not report EPERM for a finished process group, so failures are injected.
+        client = ["-c", "import os\n" + inject + "from labgrid.remote.client import main\nmain()"]
     process = subprocess.Popen(
         [sys.executable, *client, *args, "session",
          "--filter", "board=reader", "--purpose", name, "--artifacts", str(tmp_path),
@@ -165,7 +167,8 @@ def test_session_lifecycle(places, tmp_path, outcome):
 ])
 def test_session_releases_when_killpg_fails(places, tmp_path, outcome, killpg_errno):
     code = {"success": "pass", "failure": "raise SystemExit(7)", "sigterm": "import time; time.sleep(60)"}[outcome]
-    process, marker = start(tmp_path, outcome, place="reader-a", code=code, killpg_errno=killpg_errno)
+    inject = fail("killpg", f"OSError({int(killpg_errno)}, 'injected killpg failure')")
+    process, marker = start(tmp_path, outcome, place="reader-a", code=code, inject=inject)
     try:
         env = ready(process, marker)
         if outcome == "sigterm":
@@ -175,7 +178,8 @@ def test_session_releases_when_killpg_fails(places, tmp_path, outcome, killpg_er
         assert "Traceback" not in stderr
         # An unsignallable group must not leave the running command behind.
         assert not psutil.pid_exists(int(env["CHILD_PID"]))
-        assert ("killing the command" in stderr) == (outcome == "sigterm" and killpg_errno == errno.EPERM)
+        assert stderr.count("stopping the command") == (outcome == "sigterm" and killpg_errno == errno.EPERM)
+        assert ("Session cleanup warning" in stderr) == (killpg_errno == errno.EINVAL)
         metadata = json.loads((Path(env["LG_ARTIFACTS"]) / "session.json").read_text())
         assert metadata["state"] == "finished"
         if outcome != "sigterm":
@@ -183,6 +187,40 @@ def test_session_releases_when_killpg_fails(places, tmp_path, outcome, killpg_er
         assert ("cleanup_warning" in metadata) == (killpg_errno == errno.EINVAL)
     finally:
         stop(process)
+    assert_free()
+
+
+def test_session_releases_when_command_cannot_be_signalled(places, tmp_path):
+    inject = fail("killpg", "PermissionError(1, 'injected')") + fail("kill", "PermissionError(1, 'injected')")
+    process, marker = start(tmp_path, "unkillable", place="reader-a", inject=inject)
+    env = ready(process, marker)
+    try:
+        process.send_signal(signal.SIGTERM)
+        # The surviving command keeps the client's pipes open, so wait for the client first.
+        assert process.wait(timeout=25) == 143
+    finally:
+        os.kill(int(env["CHILD_PID"]), signal.SIGKILL)
+    _, stderr = process.communicate(timeout=12)
+    assert "Traceback" not in stderr
+    assert "Task was destroyed" not in stderr
+    metadata = json.loads((Path(env["LG_ARTIFACTS"]) / "session.json").read_text())
+    assert metadata["state"] == "finished"
+    assert "cannot signal the command with SIGTERM" in metadata["cleanup_warning"]
+    assert "did not exit after SIGKILL" in metadata["cleanup_warning"]
+    assert_free()
+
+
+def test_session_releases_when_stopping_fails_unexpectedly(places, tmp_path):
+    inject = fail("killpg", "RuntimeError('injected')")
+    process, marker = start(tmp_path, "unexpected", place="reader-a", code="raise SystemExit(7)", inject=inject)
+    env = ready(process, marker)
+    _, stderr = process.communicate(timeout=15)
+    assert process.returncode == 7
+    assert "Traceback" not in stderr
+    assert "Task was destroyed" not in stderr
+    metadata = json.loads((Path(env["LG_ARTIFACTS"]) / "session.json").read_text())
+    assert metadata["state"] == "finished"
+    assert "stopping the command failed: RuntimeError" in metadata["cleanup_warning"]
     assert_free()
 
 
