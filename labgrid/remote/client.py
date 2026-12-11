@@ -107,6 +107,7 @@ class ClientSession:
 
     async def run_session(self):
         from .session import run_session
+
         await run_session(self, user_error=UserError, command_error=InteractiveCommandError)
 
     def __attrs_post_init__(self):
@@ -2303,6 +2304,7 @@ def main():
     if args.command == "session":
         import math
         import uuid
+
         if os.environ.get("LG_SESSION_ID"):
             parser.error("already inside a session; run commands directly within it")
         if not math.isfinite(args.wait_timeout) or args.wait_timeout <= 0:
@@ -2389,10 +2391,12 @@ def main():
                     if args.command == "session":
                         task = session.loop.create_task(coro)
                         interrupted = []
+
                         def cancel_session(signum):
                             if not interrupted:
                                 interrupted.append(signum)
                                 task.cancel()
+
                         previous_signals = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
                         for sig in previous_signals:
                             session.loop.add_signal_handler(sig, cancel_session, sig)

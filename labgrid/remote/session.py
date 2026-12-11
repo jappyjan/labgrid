@@ -10,7 +10,7 @@ import sys
 import time
 
 from .common import Reservation, ReservationState, TAG_KEY, TAG_VAL
-from .generated import labgrid_coordinator_pb2 as messages
+from .generated import labgrid_coordinator_pb2
 
 
 async def run_session(session, *, user_error, command_error):
@@ -28,13 +28,25 @@ async def run_session(session, *, user_error, command_error):
     artifacts = Path(args.artifacts).resolve() / args.session_id
     artifacts.mkdir(parents=True, mode=0o700)
     owner = f"{session.gethostname()}/{session.getuser()}"
-    metadata = {"id": args.session_id, "owner": owner, "purpose": args.purpose,
-                "coordinator": session.address, "state": "waiting", "started": time.time()}
+    metadata = {
+        "id": args.session_id,
+        "owner": owner,
+        "purpose": args.purpose,
+        "coordinator": session.address,
+        "state": "waiting",
+        "started": time.time(),
+    }
 
     def record():
         temporary = artifacts / "session.json.tmp"
         temporary.write_text(json.dumps(metadata, indent=2) + "\n")
         temporary.replace(artifacts / "session.json")
+
+    def warn(message):
+        metadata["cleanup_warning"] = "; ".join(filter(None, [metadata.get("cleanup_warning"), message]))
+        # A lost terminal must not turn a warning into a failed cleanup.
+        with contextlib.suppress(OSError, ValueError):
+            print(f"Session cleanup warning: {message}", file=sys.stderr, flush=True)
 
     record()
     print(f"Session {args.session_id}: {args.purpose}\nArtifacts: {artifacts}", file=sys.stderr, flush=True)
@@ -43,10 +55,14 @@ async def run_session(session, *, user_error, command_error):
     attempted = False
     try:
         # Shield creation so cancellation cannot lose the token before cleanup.
-        creation = asyncio.ensure_future(session.stub.CreateReservation(
-            messages.CreateReservationRequest(filters={
-                "main": messages.Reservation.Filter(filter=filters)
-            }), timeout=10))
+        creation = asyncio.ensure_future(
+            session.stub.CreateReservation(
+                labgrid_coordinator_pb2.CreateReservationRequest(
+                    filters={"main": labgrid_coordinator_pb2.Reservation.Filter(filter=filters)}
+                ),
+                timeout=10,
+            )
+        )
         try:
             response = await asyncio.shield(creation)
         finally:
@@ -61,10 +77,11 @@ async def run_session(session, *, user_error, command_error):
             if remaining <= 0:
                 raise user_error("timed out waiting for a matching place")
             response = await session.stub.PollReservation(
-                messages.PollReservationRequest(token=token), timeout=min(10, remaining))
+                labgrid_coordinator_pb2.PollReservationRequest(token=token), timeout=min(10, remaining)
+            )
             reservation = Reservation.from_pb2(response.reservation)
             if reservation.state is ReservationState.allocated:
-                place, = reservation.allocations["main"]
+                (place,) = reservation.allocations["main"]
                 break
             if reservation.state is not ReservationState.waiting:
                 raise user_error(f"reservation entered state {reservation.state.name}")
@@ -75,20 +92,26 @@ async def run_session(session, *, user_error, command_error):
         metadata["place"] = place
         record()
         attempted = True
-        await asyncio.wait_for(session._acquire_place(place), timeout=max(.001, deadline - time.monotonic()))
+        await asyncio.wait_for(session._acquire_place(place), timeout=max(0.001, deadline - time.monotonic()))
         metadata.update(place=place, state="running")
         record()
         child_env = os.environ.copy()
         # Children use the same installed client and Python dependencies, even
         # when this executable was launched through a uv tool installation.
         child_env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + child_env.get("PATH", "")
-        child_env.update(LG_SESSION_ID=args.session_id, LG_SESSION_PURPOSE=args.purpose,
-                         LG_PLACE=place, LG_TOKEN=token, LG_COORDINATOR=session.address,
-                         LG_ARTIFACTS=str(artifacts))
+        child_env.update(
+            LG_SESSION_ID=args.session_id,
+            LG_SESSION_PURPOSE=args.purpose,
+            LG_PLACE=place,
+            LG_TOKEN=token,
+            LG_COORDINATOR=session.address,
+            LG_ARTIFACTS=str(artifacts),
+        )
         if args.config:
             child_env["LG_ENV"] = str(Path(args.config).resolve())
-        spawning = asyncio.create_task(asyncio.create_subprocess_exec(
-            *args.child, env=child_env, start_new_session=True))
+        spawning = asyncio.create_task(
+            asyncio.create_subprocess_exec(*args.child, env=child_env, start_new_session=True)
+        )
         try:
             process = await asyncio.shield(spawning)
         finally:
@@ -98,7 +121,9 @@ async def run_session(session, *, user_error, command_error):
         async def keepalive():
             while True:
                 await asyncio.sleep(1)
-                await session.stub.PollReservation(messages.PollReservationRequest(token=token), timeout=10)
+                await session.stub.PollReservation(
+                    labgrid_coordinator_pb2.PollReservationRequest(token=token), timeout=10
+                )
                 if not await asyncio.wait_for(session.sync_with_coordinator(), timeout=10):
                     raise user_error("coordinator stream disconnected; stopping child command")
                 if session.get_place(place).acquired != owner:
@@ -113,30 +138,58 @@ async def run_session(session, *, user_error, command_error):
             code = process.returncode if process.returncode > 0 else 128 - process.returncode
             raise command_error("session command failed", code)
     finally:
-        async def cleanup():
+
+        async def stop_processes():
             # Stop descendants before releasing hardware, including background children.
             if process is not None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    pass
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                await process.wait()
+                for signum in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(process.pid, signum)
+                    except ProcessLookupError:
+                        pass
+                    except OSError as error:
+                        # macOS also reports EPERM, not ESRCH, for a group that has already finished.
+                        running = process.returncode is None
+                        if not isinstance(error, PermissionError):
+                            name = signal.Signals(signum).name
+                            warn(f"cannot signal the command's process group with {name}: {error}")
+                        elif running:
+                            with contextlib.suppress(OSError, ValueError):
+                                print(
+                                    "Not permitted to signal the command's process group; killing the command",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                        if running:
+                            with contextlib.suppress(ProcessLookupError):
+                                process.kill()
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=5)
+                    except asyncio.TimeoutError:
+                        if signum is signal.SIGKILL:
+                            warn("the command did not exit after SIGKILL")
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+        async def cleanup():
             try:
-                # Drop the reservation while still holding the claim. Releasing last
-                # lets the native scheduler immediately allocate the next waiter.
-                if token:
-                    await session.stub.CancelReservation(messages.CancelReservationRequest(token=token), timeout=10)
+                await stop_processes()
+            except Exception as error:  # releasing the hardware must not be skipped
+                warn(f"stopping the command failed: {error!r}")
             finally:
-                if attempted:
-                    await session.stub.ReleasePlace(
-                        messages.ReleasePlaceRequest(placename=place, fromuser=owner), timeout=10)
+                try:
+                    # Drop the reservation while still holding the claim. Releasing last
+                    # lets the native scheduler immediately allocate the next waiter.
+                    if token:
+                        await session.stub.CancelReservation(
+                            labgrid_coordinator_pb2.CancelReservationRequest(token=token), timeout=10
+                        )
+                finally:
+                    if attempted:
+                        await session.stub.ReleasePlace(
+                            labgrid_coordinator_pb2.ReleasePlaceRequest(placename=place, fromuser=owner), timeout=10
+                        )
 
         cleaning = asyncio.create_task(cleanup())
         try:

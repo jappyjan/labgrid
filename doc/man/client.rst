@@ -14,7 +14,7 @@ This is the client to control a boards status and interface with it on remote ma
    :prog: labgrid-client
 
 Isolated command sessions (JappyJan fork)
-----------------------------------------
+-----------------------------------------
 
 Use a single session for a complete hardware operation. Build before reserving::
 
@@ -41,6 +41,8 @@ Use native commands inside the child without independently acquiring or
 releasing the place. Nested sessions are rejected. The child and descendants
 are stopped before the reservation and claim are released, including on
 failure, SIGINT or SIGTERM. The command's exit status is preserved.
+A problem while stopping them does not prevent the release; unexpected ones are
+reported and recorded as ``cleanup_warning`` in ``session.json``.
 A lost claim or failed reservation keepalive stops the child.
 
 SIGKILL of the parent and host failure can leave a claim and child processes
