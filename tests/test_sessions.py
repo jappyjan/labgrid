@@ -61,10 +61,13 @@ def places(coordinator):
         cli("-p", name, "delete")
 
 
-def fail(function, error):
-    """Client-side source replacing os.<function> with one that raises error (source text)."""
-    return (f"def {function}(*args):\n"
-            f"    raise {error}\n"
+def fail(function, error, times=None):
+    """Client-side source making os.<function> raise error (source text), optionally only the first times calls."""
+    return (f"def {function}(*args, real=os.{function}, calls=[]):\n"
+            f"    calls.append(args)\n"
+            f"    if {times!r} is None or len(calls) <= {times!r}:\n"
+            f"        raise {error}\n"
+            f"    return real(*args)\n"
             f"os.{function} = {function}\n")
 
 
@@ -203,7 +206,8 @@ def kill_session(process, env):
 
 
 def test_session_releases_when_command_cannot_be_signalled(places, tmp_path):
-    inject = fail("killpg", "PermissionError(1, 'injected')") + fail("kill", "PermissionError(1, 'injected')")
+    # Only the session's SIGTERM and SIGKILL fail: asyncio's own transport cleanup may signal it later.
+    inject = fail("killpg", "PermissionError(1, 'injected')") + fail("kill", "PermissionError(1, 'injected')", times=2)
     process, marker = start(tmp_path, "unkillable", place="reader-a", inject=inject)
     env = None
     try:
