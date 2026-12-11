@@ -1,5 +1,6 @@
 """Concurrent real CLI processes using the real coordinator and reservation queue."""
 
+import contextlib
 import errno
 import json
 import os
@@ -178,7 +179,8 @@ def test_session_releases_when_killpg_fails(places, tmp_path, outcome, killpg_er
         assert "Traceback" not in stderr
         # An unsignallable group must not leave the running command behind.
         assert not psutil.pid_exists(int(env["CHILD_PID"]))
-        assert stderr.count("stopping the command") == (outcome == "sigterm" and killpg_errno == errno.EPERM)
+        note = "Not permitted to signal the command's process group"
+        assert stderr.count(note) == (outcome == "sigterm" and killpg_errno == errno.EPERM)
         assert ("Session cleanup warning" in stderr) == (killpg_errno == errno.EINVAL)
         metadata = json.loads((Path(env["LG_ARTIFACTS"]) / "session.json").read_text())
         assert metadata["state"] == "finished"
@@ -190,17 +192,27 @@ def test_session_releases_when_killpg_fails(places, tmp_path, outcome, killpg_er
     assert_free()
 
 
+def kill_session(process, env):
+    """Stop a session client and its command that the client could not stop."""
+    if process.poll() is None:
+        process.kill()
+    if env:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(int(env["CHILD_PID"]), signal.SIGKILL)
+    return process.communicate(timeout=12)
+
+
 def test_session_releases_when_command_cannot_be_signalled(places, tmp_path):
     inject = fail("killpg", "PermissionError(1, 'injected')") + fail("kill", "PermissionError(1, 'injected')")
     process, marker = start(tmp_path, "unkillable", place="reader-a", inject=inject)
-    env = ready(process, marker)
+    env = None
     try:
+        env = ready(process, marker)
         process.send_signal(signal.SIGTERM)
         # The surviving command keeps the client's pipes open, so wait for the client first.
         assert process.wait(timeout=25) == 143
     finally:
-        os.kill(int(env["CHILD_PID"]), signal.SIGKILL)
-    _, stderr = process.communicate(timeout=12)
+        _, stderr = kill_session(process, env)
     assert "Traceback" not in stderr
     assert "Task was destroyed" not in stderr
     metadata = json.loads((Path(env["LG_ARTIFACTS"]) / "session.json").read_text())
@@ -213,9 +225,12 @@ def test_session_releases_when_command_cannot_be_signalled(places, tmp_path):
 def test_session_releases_when_stopping_fails_unexpectedly(places, tmp_path):
     inject = fail("killpg", "RuntimeError('injected')")
     process, marker = start(tmp_path, "unexpected", place="reader-a", code="raise SystemExit(7)", inject=inject)
-    env = ready(process, marker)
-    _, stderr = process.communicate(timeout=15)
-    assert process.returncode == 7
+    env = None
+    try:
+        env = ready(process, marker)
+        assert process.wait(timeout=15) == 7
+    finally:
+        _, stderr = kill_session(process, env)
     assert "Traceback" not in stderr
     assert "Task was destroyed" not in stderr
     metadata = json.loads((Path(env["LG_ARTIFACTS"]) / "session.json").read_text())

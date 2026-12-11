@@ -161,9 +161,10 @@ async def run_session(session, *, user_error, command_error):
                 warn(f"cannot signal the command's process group with {name}: {error}")
                 if process.returncode is not None:
                     return
-            # The group cannot be signalled: at least stop the command itself.
+            # The group cannot be signalled: at least stop the command itself. os.kill
+            # leaves reaping the command to asyncio's child watcher.
             try:
-                process.send_signal(signum)
+                os.kill(process.pid, signum)
             except ProcessLookupError:
                 pass
             except OSError as error:
