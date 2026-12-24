@@ -9,8 +9,51 @@ import signal
 import sys
 import time
 
+import grpc
+
 from .common import Reservation, ReservationState, TAG_KEY, TAG_VAL
 from .generated import labgrid_coordinator_pb2
+
+
+# Seconds the coordinator may stay slow or unreachable before a session gives up. The reservation
+# survives that: it does not expire while the place is claimed, and only 60 s after the last poll while waiting.
+COORDINATOR_GRACE = 30
+
+
+class CoordinatorUnavailable(Exception):
+    """The update stream is closed and cannot be reopened right now."""
+
+
+class CoordinatorGrace:
+    """Lets repeated coordinator calls fail for up to COORDINATOR_GRACE seconds in a row."""
+
+    def __init__(self, note, user_error):
+        self.note = note
+        self.user_error = user_error
+        self.last_answer = time.monotonic()
+        self.failing = False
+
+    @contextlib.contextmanager
+    def tolerate(self):
+        try:
+            yield
+        except (grpc.aio.AioRpcError, asyncio.TimeoutError, CoordinatorUnavailable) as error:
+            reason = "connection lost" if isinstance(error, CoordinatorUnavailable) else "no answer in time"
+            if isinstance(error, grpc.aio.AioRpcError):
+                if error.code() not in (grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.UNAVAILABLE):
+                    raise
+                reason = error.code().name
+            silence = time.monotonic() - self.last_answer
+            if silence >= COORDINATOR_GRACE:
+                raise self.user_error(f"coordinator did not answer for {silence:.0f} s ({reason})") from error
+            if not self.failing:
+                self.note(f"Coordinator is not answering ({reason}); retrying for up to {COORDINATOR_GRACE} s")
+            self.failing = True
+        else:
+            if self.failing:
+                self.note("Coordinator is answering again")
+            self.failing = False
+            self.last_answer = time.monotonic()
 
 
 async def run_session(session, *, user_error, command_error):
@@ -51,6 +94,12 @@ async def run_session(session, *, user_error, command_error):
         metadata["cleanup_warning"] = "; ".join(filter(None, [metadata.get("cleanup_warning"), message]))
         note(f"Session cleanup warning: {message}")
 
+    async def update_places():
+        """Wait until all pending place updates have arrived, on a new stream if the old one was closed."""
+        connected = not session.stopping.is_set() and await session.sync_with_coordinator()
+        if not connected and not await session.reconnect():
+            raise CoordinatorUnavailable()
+
     record()
     print(f"Session {args.session_id}: {args.purpose}\nArtifacts: {artifacts}", file=sys.stderr, flush=True)
     token = place = process = None
@@ -75,13 +124,19 @@ async def run_session(session, *, user_error, command_error):
             record()
 
         deadline = time.monotonic() + args.wait_timeout
+        grace = CoordinatorGrace(note, user_error)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise user_error("timed out waiting for a matching place")
-            response = await session.stub.PollReservation(
-                labgrid_coordinator_pb2.PollReservationRequest(token=token), timeout=min(10, remaining)
-            )
+            response = None
+            with grace.tolerate():
+                response = await session.stub.PollReservation(
+                    labgrid_coordinator_pb2.PollReservationRequest(token=token), timeout=min(10, remaining)
+                )
+            if response is None:
+                await asyncio.sleep(min(1, remaining))
+                continue
             reservation = Reservation.from_pb2(response.reservation)
             if reservation.state is ReservationState.allocated:
                 (place,) = reservation.allocations["main"]
@@ -90,8 +145,11 @@ async def run_session(session, *, user_error, command_error):
                 raise user_error(f"reservation entered state {reservation.state.name}")
             await asyncio.sleep(min(1, remaining))
 
-        if not await asyncio.wait_for(session.sync_with_coordinator(), timeout=10):
-            raise user_error("coordinator stream disconnected before acquisition")
+        while True:
+            with grace.tolerate():
+                await asyncio.wait_for(update_places(), timeout=10)
+                break
+            await asyncio.sleep(1)
         metadata["place"] = place
         record()
         attempted = True
@@ -122,15 +180,16 @@ async def run_session(session, *, user_error, command_error):
             process = await spawning
 
         async def keepalive():
+            grace = CoordinatorGrace(note, user_error)
             while True:
                 await asyncio.sleep(1)
-                await session.stub.PollReservation(
-                    labgrid_coordinator_pb2.PollReservationRequest(token=token), timeout=10
-                )
-                if not await asyncio.wait_for(session.sync_with_coordinator(), timeout=10):
-                    raise user_error("coordinator stream disconnected; stopping child command")
-                if session.get_place(place).acquired != owner:
-                    raise user_error("session lost its claim; stopping child command")
+                with grace.tolerate():
+                    await session.stub.PollReservation(
+                        labgrid_coordinator_pb2.PollReservationRequest(token=token), timeout=10
+                    )
+                    await asyncio.wait_for(update_places(), timeout=10)
+                    if session.get_place(place).acquired != owner:
+                        raise user_error("session lost its claim; stopping child command")
 
         tasks = [asyncio.create_task(process.wait()), asyncio.create_task(keepalive())]
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)

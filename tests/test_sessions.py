@@ -295,3 +295,77 @@ def test_interrupt_during_cleanup_still_releases(places, coordinator, tmp_path):
     stdout, stderr = process.communicate(timeout=15)
     assert process.returncode == 143, (stdout, stderr)
     assert_free()
+
+
+@pytest.mark.parametrize("seconds", [
+    12,  # one call times out
+    20,  # the keepalive pings time out as well and close the update stream
+])
+def test_session_survives_slow_coordinator(places, coordinator, tmp_path, seconds):
+    running, marker = start(tmp_path, "running", place="reader-a")
+    processes = [running]
+    try:
+        ready(running, marker)
+        waiting, waiting_marker = start(tmp_path, "waiting", place="reader-a", timeout=90)
+        processes.append(waiting)
+        deadline = time.monotonic() + 10
+        while cli("reservations").stdout.count("Reservation '") < 2:
+            assert time.monotonic() < deadline
+        coordinator.suspend_tree()
+        time.sleep(seconds)
+        coordinator.resume_tree()
+        time.sleep(12)  # gRPC waits a few seconds before it connects again
+        assert running.poll() is None, running.communicate()
+        assert waiting.poll() is None, waiting.communicate()
+        assert not waiting_marker.exists()
+        _, stderr = stop(running)
+        assert "Coordinator is not answering" in stderr
+        assert "Coordinator is answering again" in stderr
+        ready(waiting, waiting_marker)
+        assert "Coordinator is answering again" in stop(waiting)[1]
+    finally:
+        coordinator.resume_tree()
+        for process in processes:
+            stop(process)
+    assert_free()
+
+
+def test_session_notices_claim_lost_while_disconnected(places, coordinator, tmp_path):
+    process, marker = start(tmp_path, "kicked", place="reader-a")
+    try:
+        env = ready(process, marker)
+        # Only this client is cut off: the coordinator gives its place away meanwhile.
+        process.send_signal(signal.SIGSTOP)
+        cli("-p", "reader-a", "release", "--kick")
+        time.sleep(27)  # until the coordinator's keepalive pings have closed the connection
+        process.send_signal(signal.SIGCONT)
+        _, stderr = process.communicate(timeout=30)
+        assert process.returncode == 1, stderr
+        assert "session lost its claim" in stderr
+        assert not psutil.pid_exists(int(env["CHILD_PID"]))
+    finally:
+        process.send_signal(signal.SIGCONT)
+        stop(process)
+    assert_free()
+
+
+def test_session_stops_when_coordinator_stays_unreachable(places, coordinator, tmp_path):
+    inject = "import labgrid.remote.session\nlabgrid.remote.session.COORDINATOR_GRACE = 1\n"
+    process, marker = start(tmp_path, "unreachable", place="reader-a", inject=inject)
+    try:
+        env = ready(process, marker)
+        coordinator.suspend_tree()
+        deadline = time.monotonic() + 15
+        while psutil.pid_exists(int(env["CHILD_PID"])):
+            assert time.monotonic() < deadline, "the command kept running without a coordinator"
+            time.sleep(.1)
+        coordinator.resume_tree()
+        _, stderr = process.communicate(timeout=15)
+        assert process.returncode == 1, stderr
+        assert "coordinator did not answer for" in stderr
+        metadata = json.loads((Path(env["LG_ARTIFACTS"]) / "session.json").read_text())
+        assert metadata["state"] == "finished"
+    finally:
+        coordinator.resume_tree()
+        stop(process)
+    assert_free()

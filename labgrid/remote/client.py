@@ -168,6 +168,17 @@ class ClientSession:
             pass
         self.cancel_pending_syncs()
 
+    async def reconnect(self):
+        """Reopens a closed update stream with fresh places and resources. Returns False if that failed."""
+        await self.stop()
+        self.out_queue = asyncio.Queue()
+        self.stopping.clear()
+        try:
+            await self.start()
+        except ServerError:
+            return False
+        return True
+
     async def close(self):
         """Closes the channel to the coordinator."""
         await self.channel.close()
